@@ -22,13 +22,32 @@ use crate::{
     types::SerBlock,
 };
 
+// Knots omits SHA256d `difficulty` on BLAKE2b blocks; neither call needs it.
+#[derive(serde_derive::Deserialize)]
+struct BlockchainInfo {
+    blocks: u64,
+    headers: u64,
+    #[serde(rename = "initialblockdownload")]
+    initial_block_download: bool,
+    pruned: bool,
+}
+
+#[derive(serde_derive::Deserialize)]
+struct BlockTxids {
+    tx: Vec<Txid>,
+}
+
+fn get_blockchain_info(client: &Client) -> bitcoincore_rpc::Result<BlockchainInfo> {
+    client.call("getblockchaininfo", &[])
+}
+
 enum PollResult {
     Done(Result<()>),
     Retry,
 }
 
 fn rpc_poll(client: &mut Client, skip_block_download_wait: bool) -> PollResult {
-    match client.get_blockchain_info() {
+    match get_blockchain_info(client) {
         Ok(info) => {
             if skip_block_download_wait {
                 // bitcoind RPC is available, don't wait for block download to finish
@@ -134,7 +153,7 @@ impl Daemon {
         if !network_info.network_active {
             bail!("electrs requires active bitcoind p2p network");
         }
-        let info = rpc.get_blockchain_info()?;
+        let info = get_blockchain_info(&rpc)?;
         if info.pruned {
             bail!("electrs requires non-pruned bitcoind node");
         }
@@ -230,11 +249,11 @@ impl Daemon {
     }
 
     pub(crate) fn get_block_txids(&self, blockhash: BlockHash) -> Result<Vec<Txid>> {
-        Ok(self
+        let block: BlockTxids = self
             .rpc
-            .get_block_info(&blockhash)
-            .context("failed to get block txids")?
-            .tx)
+            .call("getblock", &[json!(blockhash), json!(1)])
+            .context("failed to get block txids")?;
+        Ok(block.tx)
     }
 
     pub(crate) fn get_mempool_info(&self) -> Result<json::GetMempoolInfoResult> {
@@ -353,5 +372,27 @@ where
             Ok(values)
         }
         Err(err) => bail!("batch {} request failed: {}", name, err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_replies_accept_either_difficulty_field() {
+        let txid: Txid = "12".repeat(32).parse().unwrap();
+        for field in ["difficulty", "difficulty_blake2b"] {
+            let info: BlockchainInfo = serde_json::from_value(json!({
+                (field): 1.0, "blocks": 2, "headers": 3, "initialblockdownload": true, "pruned": false
+            }))
+            .unwrap();
+            assert_eq!((info.blocks, info.headers), (2, 3));
+            assert!(info.initial_block_download && !info.pruned);
+
+            let block: BlockTxids =
+                serde_json::from_value(json!({(field): 1.0, "tx": [txid]})).unwrap();
+            assert_eq!(block.tx, [txid]);
+        }
     }
 }
